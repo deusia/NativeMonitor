@@ -11,6 +11,41 @@ struct Counters: Equatable {
     }
 }
 
+/// 累计量用于展示，速率必须在相同的一组驱动实例之间逐个差分。
+struct DiskCounters {
+    private let devices: [UInt64: Counters]
+    let first: UInt64
+    let second: UInt64
+
+    init?(devices: [UInt64: Counters]) {
+        guard !devices.isEmpty else { return nil }
+        var read: UInt64 = 0, written: UInt64 = 0
+        for counters in devices.values {
+            let (nextRead, readOverflow) = read.addingReportingOverflow(counters.first)
+            let (nextWritten, writeOverflow) = written.addingReportingOverflow(counters.second)
+            guard !readOverflow, !writeOverflow else { return nil }
+            read = nextRead
+            written = nextWritten
+        }
+        self.devices = devices
+        first = read
+        second = written
+    }
+
+    func rates(since previous: DiskCounters, seconds: TimeInterval) -> (Double, Double)? {
+        // 设备替换或单盘归零时，即使合计仍增长也应等下一次采样。
+        guard devices.count == previous.devices.count else { return nil }
+        var read = 0.0, written = 0.0
+        for (id, current) in devices {
+            guard let old = previous.devices[id],
+                  let rate = current.rates(since: old, seconds: seconds) else { return nil }
+            read += rate.0
+            written += rate.1
+        }
+        return (read, written)
+    }
+}
+
 struct CPUCounters {
     let user: UInt64
     let system: UInt64
@@ -37,7 +72,25 @@ struct MemoryReading {
     let swapUsed: UInt64?
 }
 struct VolumeReading { let total: UInt64; let available: UInt64 }
-struct InterfaceCounters { let name: String; let counters: Counters }
+struct InterfaceCounters {
+    let name: String
+    let index: UInt32
+    let counters: Counters
+
+    // 两批数据均由 network() 按名称排序。同名接口重建后索引可能改变，
+    // 即使累计值更大也不能跨接口差分，任一接口变化都要重新建立整机基线。
+    static func rates(_ current: [Self], since previous: [Self], seconds: TimeInterval) -> (Double, Double)? {
+        guard !current.isEmpty, current.count == previous.count else { return nil }
+        var received = 0.0, sent = 0.0
+        for (item, old) in zip(current, previous) {
+            guard item.name == old.name, item.index == old.index,
+                  let rate = item.counters.rates(since: old.counters, seconds: seconds) else { return nil }
+            received += rate.0
+            sent += rate.1
+        }
+        return (received, sent)
+    }
+}
 
 struct CPUCluster: Identifiable, Equatable {
     let id: Int
@@ -159,7 +212,10 @@ struct SystemReader {
                   entry.ifa_flags & UInt32(IFF_LOOPBACK) == 0 else { continue }
             let name = String(cString: entry.ifa_name)
             // 限定 en 前缀，避免将常见 VPN 和桥接接口与底层接口重复计数。
-            if name.hasPrefix("en") { names[if_nametoindex(name)] = name }
+            guard name.hasPrefix("en") else { continue }
+            let index = if_nametoindex(name)
+            guard index != 0, index <= Int32.max, names[index] == nil else { return nil }
+            names[index] = name
         }
         var result: [InterfaceCounters] = []
         for (index, name) in names {
@@ -168,21 +224,43 @@ struct SystemReader {
             var size = MemoryLayout<ifmibdata>.size
             // NET_RT_IFLIST2 在部分系统对普通进程截断计数器，IFDATA_GENERAL 返回完整值。
             guard sysctl(&mib, u_int(mib.count), &data, &size, nil, 0) == 0, size == MemoryLayout<ifmibdata>.size else { return nil }
-            result.append(InterfaceCounters(name: name, counters: Counters(first: data.ifmd_data.ifi_ibytes, second: data.ifmd_data.ifi_obytes)))
+            // 枚举后接口可能被移除，避免把复用索引的新接口记到旧名称下。
+            let matches = withUnsafeBytes(of: data.ifmd_name) { bytes in
+                bytes.prefix(while: { $0 != 0 }).elementsEqual(name.utf8)
+            }
+            guard matches else { return nil }
+            result.append(InterfaceCounters(name: name, index: index, counters: Counters(first: data.ifmd_data.ifi_ibytes, second: data.ifmd_data.ifi_obytes)))
         }
         return result.sorted { $0.name < $1.name }
     }
-    static func disk() -> Counters? {
+    // 磁盘映像的读写可能同时出现在底层磁盘中。仅排除明确的虚拟接口，
+    // 未提供协议字段的驱动仍可参与统计。
+    static func isVirtualDisk(protocolCharacteristics: [String: Any]?) -> Bool {
+        protocolCharacteristics?["Physical Interconnect"] as? String == "Virtual Interface"
+    }
+
+    private static func diskProtocol(_ driver: io_registry_entry_t) -> [String: Any]? {
+        var device: io_registry_entry_t = 0
+        guard IORegistryEntryGetParentEntry(driver, kIOServicePlane, &device) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(device) }
+        return IORegistryEntryCreateCFProperty(device, "Protocol Characteristics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any]
+    }
+
+    static func disk() -> DiskCounters? {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &iterator) == KERN_SUCCESS else { return nil }
         defer { IOObjectRelease(iterator) }
-        var read: UInt64 = 0, written: UInt64 = 0, found = false
+        var devices: [UInt64: Counters] = [:]
         while case let service = IOIteratorNext(iterator), service != 0 {
             defer { IOObjectRelease(service) }
+            guard !isVirtualDisk(protocolCharacteristics: diskProtocol(service)) else { continue }
             guard let statistics = IORegistryEntryCreateCFProperty(service, "Statistics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any],
                   let r = statistics["Bytes (Read)"] as? NSNumber, let w = statistics["Bytes (Write)"] as? NSNumber else { continue }
-            read &+= r.uint64Value; written &+= w.uint64Value; found = true
+            var id: UInt64 = 0
+            guard IORegistryEntryGetRegistryEntryID(service, &id) == KERN_SUCCESS, devices[id] == nil else { return nil }
+            devices[id] = Counters(first: r.uint64Value, second: w.uint64Value)
         }
-        return found ? Counters(first: read, second: written) : nil
+        guard IOIteratorIsValid(iterator) != 0 else { return nil }
+        return DiskCounters(devices: devices)
     }
 }

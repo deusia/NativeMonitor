@@ -1,7 +1,123 @@
+import Combine
 import XCTest
 @testable import NativeMonitor
 
 final class SystemReaderTests: XCTestCase {
+    @MainActor func testCallbacksAfterSleepExpireAllRequestsOnceBeforeNextTimerTick() async throws {
+        let suite = "NativeMonitorTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var instant = ContinuousClock.now
+        let model = MonitorModel(defaults: defaults, clock: { instant })
+        model.interval = 5
+        let date = Date().addingTimeInterval(-1)
+        let previous = MetricReading(date: date, value: 42, status: "", facts: [], rows: [])
+        model.record([.disk: previous, .gpu: previous], at: date)
+        var publications = 0
+        let subscription = model.$readings.dropFirst().sink { _ in publications += 1 }
+        defer { model.stop(); subscription.cancel() }
+        model.start()
+        // 让请求发出后、主线程处理首次回调前越过超时线，模拟休眠后的回调先于定时器到达。
+        instant = instant.advanced(by: .seconds(16))
+        for _ in 0..<100 where publications == 0 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(publications, 1)
+        for metric in [Metric.cpu, .memory, .network, .disk, .gpu] {
+            XCTAssertEqual(model.readings[metric]?.status, "采样超时，等待恢复")
+            XCTAssertNil(model.readings[metric]?.value)
+        }
+        XCTAssertEqual(model.histories[.disk]?.map(\.value), [42])
+        XCTAssertEqual(model.histories[.gpu]?.map(\.value), [42])
+        XCTAssertEqual(model.sensorStatus, "传感器采样超时，等待恢复")
+        XCTAssertTrue(model.sensors.isEmpty)
+    }
+
+    func testLongGapAndDiscardedRequestRebuildRateBaselines() throws {
+        let collector = MonitorCollector()
+        let start = ContinuousClock.now
+        let hasNetwork = try !XCTUnwrap(SystemReader.network()).isEmpty
+        func check(_ seconds: Int, waiting: Bool, reset: Bool = false) {
+            // 仅推进用于判断断档的连续时钟。实际速率仍使用真实计数器和单调读取时间。
+            if !waiting { Thread.sleep(forTimeInterval: 0.15) }
+            let readings = collector.read(startedAt: start.advanced(by: .seconds(seconds)),
+                                          timeout: 15, resetBaseline: reset)
+            XCTAssertNotNil(readings[.memory]?.value)
+            for metric in hasNetwork ? [Metric.cpu, .disk, .network] : [.cpu, .disk] {
+                XCTAssertEqual(readings[metric]?.value == nil, waiting, "\(metric) at \(seconds)")
+                XCTAssertEqual(readings[metric]?.series.isEmpty, waiting)
+            }
+        }
+        check(0, waiting: true)
+        check(15, waiting: false)
+        check(31, waiting: true)
+        check(36, waiting: false)
+        check(41, waiting: true, reset: true)
+        check(46, waiting: false)
+    }
+
+    @MainActor func testHistoryBreaksAfterMissingSamplesAndLongGapsWithoutLosingExtrema() throws {
+        let suite = "NativeMonitorTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = MonitorModel(defaults: defaults)
+        model.interval = 2
+        let start = Date(timeIntervalSince1970: 1_000)
+        func record(_ seconds: Int, _ value: Double?) {
+            let date = start.addingTimeInterval(Double(seconds))
+            let reading = MetricReading(date: date, value: value, status: value == nil ? "等待恢复" : "读取",
+                                        facts: [], rows: [], series: value.map { ["读取": $0] } ?? [:])
+            model.record([.disk: reading], at: date)
+        }
+        for second in 0...9 { record(second, second == 5 ? 500 : Double(second)) }
+        record(10, nil)
+        record(11, nil)
+        let missing = model.snapshot(.disk)
+        XCTAssertEqual(missing.missingReason, "等待恢复")
+        XCTAssertEqual(missing.history.count, 10)
+        XCTAssertTrue(missing.samples(.short).isEmpty)
+        XCTAssertTrue(missing.seriesSamples(.short).isEmpty)
+        record(12, 12)
+        XCTAssertTrue(model.snapshot(.disk).startsNewSegment)
+        record(18, 18)
+        XCTAssertFalse(model.snapshot(.disk).startsNewSegment)
+        record(25, 25)
+        XCTAssertTrue(model.snapshot(.disk).startsNewSegment)
+        model.interval = 5
+        for second in 26...35 { record(second, second == 30 ? 600 : Double(second)) }
+        let snapshot = model.snapshot(.disk)
+        XCTAssertFalse(snapshot.startsNewSegment)
+        XCTAssertEqual(snapshot.history.count, 23)
+        let samples = snapshot.samples(.short, limit: 4)
+        XCTAssertEqual(samples.map(\.segment), [0, 0, 0, 0, 1, 1, 2, 2, 2, 2])
+        XCTAssertEqual(samples.map(\.value), [0, 1, 500, 9, 12, 18, 25, 26, 600, 35])
+        let series = snapshot.seriesSamples(.short, limit: 4)
+        XCTAssertEqual(series.map(\.value), samples.map(\.value))
+        XCTAssertEqual(Set(series.map(\.segment)).count, 3)
+        record(50, 50)
+        XCTAssertFalse(model.snapshot(.disk).startsNewSegment)
+        record(66, 66)
+        XCTAssertTrue(model.snapshot(.disk).startsNewSegment)
+    }
+
+    @MainActor func testCPUHistorySurvivesUnavailableCoreListUntilCoreCountChanges() {
+        let model = MonitorModel()
+        let start = Date(timeIntervalSince1970: 1_000)
+        func record(_ seconds: Int, cores: [Double?]) {
+            let date = start.addingTimeInterval(Double(seconds))
+            let reading = MetricReading(date: date, value: cores.isEmpty ? nil : 10,
+                                        status: "", facts: [], rows: [], cores: cores)
+            model.record([.cpu: reading], at: date)
+        }
+        record(0, cores: [5, 5])
+        record(1, cores: [])
+        record(2, cores: [5, 5])
+        XCTAssertEqual(model.snapshot(.cpu).samples(.short).map(\.segment), [0, 1])
+        record(3, cores: [])
+        record(4, cores: [10])
+        XCTAssertEqual(model.snapshot(.cpu).history.map(\.date), [start.addingTimeInterval(4)])
+    }
+
     func testCounterRatesRejectResetAndInvalidIntervals() throws {
         let old = Counters(first: 100, second: 200)
         let current = Counters(first: 300, second: 500)
@@ -10,6 +126,44 @@ final class SystemReaderTests: XCTestCase {
         XCTAssertEqual(rates.1, 150)
         XCTAssertNil(old.rates(since: current, seconds: 2))
         XCTAssertNil(current.rates(since: old, seconds: 0))
+    }
+    func testDiskRatesMatchDriverIDsRegardlessOfEnumerationOrder() throws {
+        let old = try XCTUnwrap(DiskCounters(devices: [
+            1: Counters(first: 100, second: 200), 2: Counters(first: 400, second: 600)
+        ]))
+        let current = try XCTUnwrap(DiskCounters(devices: [
+            2: Counters(first: 600, second: 900), 1: Counters(first: 120, second: 250)
+        ]))
+        XCTAssertEqual(current.first, 720)
+        XCTAssertEqual(current.second, 1150)
+        let rates = try XCTUnwrap(current.rates(since: old, seconds: 0.5))
+        XCTAssertEqual(rates.0, 440)
+        XCTAssertEqual(rates.1, 700)
+        XCTAssertNil(current.rates(since: old, seconds: 0))
+    }
+    func testDiskChangesRequireNewBaselineEvenWhenTotalsIncrease() throws {
+        let counter = Counters(first: 100, second: 100)
+        let increased = Counters(first: 1000, second: 1000)
+        let old = try XCTUnwrap(DiskCounters(devices: [1: counter, 2: counter]))
+        let added = try XCTUnwrap(DiskCounters(devices: [1: counter, 2: counter, 3: increased]))
+        let removed = try XCTUnwrap(DiskCounters(devices: [1: increased]))
+        let replaced = try XCTUnwrap(DiskCounters(devices: [1: counter, 3: increased]))
+        let reset = try XCTUnwrap(DiskCounters(devices: [1: increased, 2: Counters(first: 0, second: 200)]))
+        for current in [added, removed, replaced, reset] {
+            XCTAssertNil(current.rates(since: old, seconds: 1))
+            let stable = try XCTUnwrap(current.rates(since: current, seconds: 1))
+            XCTAssertEqual(stable.0, 0)
+            XCTAssertEqual(stable.1, 0)
+        }
+        XCTAssertNil(DiskCounters(devices: [:]))
+        XCTAssertNil(DiskCounters(devices: [1: counter, 2: Counters(first: UInt64.max, second: 0)]))
+    }
+    func testOnlyExplicitVirtualDiskInterfacesAreExcluded() {
+        XCTAssertTrue(SystemReader.isVirtualDisk(protocolCharacteristics: ["Physical Interconnect": "Virtual Interface"]))
+        XCTAssertFalse(SystemReader.isVirtualDisk(protocolCharacteristics: ["Physical Interconnect": "Apple Fabric"]))
+        XCTAssertFalse(SystemReader.isVirtualDisk(protocolCharacteristics: ["Physical Interconnect": "USB"]))
+        XCTAssertFalse(SystemReader.isVirtualDisk(protocolCharacteristics: ["Physical Interconnect Location": "Virtual Interface"]))
+        XCTAssertFalse(SystemReader.isVirtualDisk(protocolCharacteristics: nil))
     }
     func testCPUPercentages() throws {
         let old = CPUCounters(user: 10, system: 20, idle: 30, nice: 10)
@@ -61,6 +215,24 @@ final class SystemReaderTests: XCTestCase {
         }
         XCTAssertFalse(collector.readGPU().status.isEmpty)
     }
+    func testNetworkRatesRejectInterfaceReplacementAndRecover() throws {
+        func sample(_ name: String, _ index: UInt32, _ bytes: UInt64) -> InterfaceCounters {
+            InterfaceCounters(name: name, index: index, counters: Counters(first: bytes, second: bytes * 2))
+        }
+        let initial = [sample("en0", 4, 100), sample("en1", 7, 300)]
+        let replaced = [sample("en0", 5, 9000), sample("en1", 7, 600)]
+        let renamed = [sample("en0", 4, 200), sample("en2", 7, 600)]
+        for changed in [replaced, renamed, [initial[0]], []] {
+            XCTAssertNil(InterfaceCounters.rates(changed, since: initial, seconds: 2))
+        }
+        let next = [sample("en0", 5, 9200), sample("en1", 7, 700)]
+        let rates = try XCTUnwrap(InterfaceCounters.rates(next, since: replaced, seconds: 2))
+        XCTAssertEqual(rates.0, 150)
+        XCTAssertEqual(rates.1, 300)
+        XCTAssertNil(InterfaceCounters.rates(next, since: replaced, seconds: 0))
+        XCTAssertNil(InterfaceCounters.rates([sample("en0", 5, 50000), initial[1]], since: replaced, seconds: 2))
+    }
+
     func testNetworkCountersMatchNetstatWithoutTruncation() throws {
         let before = try XCTUnwrap(SystemReader.network())
         guard let candidate = before.first(where: { $0.counters.first > 0 || $0.counters.second > 0 }) else {
@@ -78,7 +250,7 @@ final class SystemReaderTests: XCTestCase {
         XCTAssertEqual(process.terminationStatus, 0)
         let line = try XCTUnwrap(String(data: output, encoding: .utf8)?.split(separator: "\n").first {
             let fields = $0.split(whereSeparator: \.isWhitespace)
-            return fields.count >= 10 && fields[0] == Substring(candidate.name) && fields[2].hasPrefix("<Link#")
+            return fields.count >= 10 && fields[0] == Substring(candidate.name) && fields[2] == "<Link#\(candidate.index)>"
         })
         let fields = line.split(whereSeparator: \.isWhitespace)
         let received = try XCTUnwrap(UInt64(fields[fields.count - 5]))

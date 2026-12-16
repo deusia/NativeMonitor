@@ -2,8 +2,9 @@ import Foundation
 
 // 系统、GPU 和传感器采样分别串行，且各自只访问所属状态。
 final class MonitorCollector: @unchecked Sendable {
+    private var previousSystemStart: ContinuousClock.Instant?
     private var previousCPU: [CPUCounters]?
-    private var previousDisk: (TimeInterval, Counters)?
+    private var previousDisk: (TimeInterval, DiskCounters)?
     private var previousNetwork: (TimeInterval, [InterfaceCounters])?
     private var sensorReader: SensorReader?
     func readSensors() -> [SensorReading]? {
@@ -26,7 +27,22 @@ final class MonitorCollector: @unchecked Sendable {
         guard let value else { return "—" }
         return Self.text(ValueFormat.memoryGigabytes(value), suffix: "GB")
     }
-    func read() -> [Metric: MetricReading] {
+    // 各数据源独立取读取前后的单调时间中点，避免前序采集耗时波动影响速率。
+    private static func timedRead<T>(_ read: () -> T?) -> (T?, TimeInterval) {
+        let start = ProcessInfo.processInfo.systemUptime
+        let value = read()
+        return (value, (start + ProcessInfo.processInfo.systemUptime) / 2)
+    }
+    func read(startedAt: ContinuousClock.Instant = .now, timeout: TimeInterval = 6,
+              resetBaseline: Bool = false) -> [Metric: MetricReading] {
+        // 连续时钟包含睡眠时间。跨休眠或上次请求被丢弃时，不展示横跨空档的平均速率。
+        // 仅由系统采集任务修改这些基线，主线程超时处理不直接碰正在读取的计数器。
+        if resetBaseline || previousSystemStart.map({ $0.duration(to: startedAt) > .seconds(timeout) }) == true {
+            previousCPU = nil
+            previousDisk = nil
+            previousNetwork = nil
+        }
+        previousSystemStart = startedAt
         let date = Date(), uptime = ProcessInfo.processInfo.systemUptime
         var result: [Metric: MetricReading] = [:]
         var loads = [Double](repeating: 0, count: 3)
@@ -47,21 +63,18 @@ final class MonitorCollector: @unchecked Sendable {
                 Fact(label: "物理内存", value: Self.memoryBytes(memory.total)), Fact(label: "压缩", value: Self.memoryBytes(memory.compressed)), Fact(label: "交换已用", value: Self.memoryBytes(memory.swapUsed))
             ], rows: [Fact(label: "活跃", value: Self.memoryBytes(memory.active)), Fact(label: "不可换出", value: Self.memoryBytes(memory.wired)), Fact(label: "非活跃页", value: Self.memoryBytes(memory.inactive)), Fact(label: "空闲页", value: Self.memoryBytes(memory.free)), Fact(label: "已用比例", value: Self.text(Double(memory.used) / Double(memory.total) * 100, suffix: "%"))], series: ["活跃": ValueFormat.memoryGigabytes(memory.active), "非活跃": ValueFormat.memoryGigabytes(memory.inactive), "不可换出": ValueFormat.memoryGigabytes(memory.wired), "压缩": ValueFormat.memoryGigabytes(memory.compressed), "空闲": ValueFormat.memoryGigabytes(memory.free)])
         } else { result[.memory] = Self.unavailable(date, "内存数据不可用") }
-        let disk = SystemReader.disk()
-        let diskRates = disk.flatMap { current in previousDisk.flatMap { current.rates(since: $0.1, seconds: uptime - $0.0) } }
-        previousDisk = disk.map { (uptime, $0) }
+        let (disk, diskTime) = Self.timedRead(SystemReader.disk)
+        let diskRates = disk.flatMap { current in previousDisk.flatMap { current.rates(since: $0.1, seconds: diskTime - $0.0) } }
+        previousDisk = disk.map { (diskTime, $0) }
         let volume = SystemReader.volume()
         result[.disk] = MetricReading(date: date, value: diskRates.map { $0.0 / 1e6 }, status: disk == nil ? "磁盘计数器不可用" : diskRates == nil ? "等待磁盘采样" : "设备读取速率", facts: [
             Fact(label: "读取", value: diskRates.map { ValueFormat.rate($0.0, precision: 1) } ?? "—"), Fact(label: "写入", value: diskRates.map { ValueFormat.rate($0.1, precision: 1) } ?? "—"), Fact(label: "可用容量", value: Self.bytes(volume?.available))
         ], rows: [Fact(label: "主目录卷总容量", value: Self.bytes(volume?.total)), Fact(label: "主目录卷可用", value: Self.bytes(volume?.available)), Fact(label: "设备累计读取", value: Self.bytes(disk?.first)), Fact(label: "设备累计写入", value: Self.bytes(disk?.second))], series: diskRates.map { ["读取": $0.0 / 1e6, "写入": $0.1 / 1e6] } ?? [:])
-        let interfaces = SystemReader.network()
-        var networkRates: (Double, Double)?
-        if let interfaces, !interfaces.isEmpty, let old = previousNetwork,
-           interfaces.map(\.name) == old.1.map(\.name), uptime > old.0 {
-            let rates = zip(interfaces, old.1).map { $0.counters.rates(since: $1.counters, seconds: uptime - old.0) }
-            if rates.allSatisfy({ $0 != nil }) { networkRates = rates.compactMap { $0 }.reduce((0, 0)) { ($0.0 + $1.0, $0.1 + $1.1) } }
+        let (interfaces, networkTime) = Self.timedRead(SystemReader.network)
+        let networkRates = interfaces.flatMap { current in
+            previousNetwork.flatMap { InterfaceCounters.rates(current, since: $0.1, seconds: networkTime - $0.0) }
         }
-        previousNetwork = interfaces.map { (uptime, $0) }
+        previousNetwork = interfaces.map { (networkTime, $0) }
         let networkStatus = interfaces == nil ? "网络计数器不可用" : interfaces!.isEmpty ? "无运行中的 en 接口" : networkRates == nil ? "等待网络采样" : "接口接收速率"
         let received = interfaces?.reduce(UInt64(0)) { $0 &+ $1.counters.first }
         let sent = interfaces?.reduce(UInt64(0)) { $0 &+ $1.counters.second }

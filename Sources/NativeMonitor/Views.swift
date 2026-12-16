@@ -237,6 +237,12 @@ func chartAxisReading(_ value: Double, snapshot: Snapshot) -> String {
                                          metric: snapshot.metric, precision: snapshot.precision)
 }
 
+// 单样本段没有可连接的线，仍用小圆点标记真实采样。
+private func singlePointSegments<Point, Segment: Hashable>(_ points: [Point], by segment: KeyPath<Point, Segment>) -> Set<Segment> {
+    let counts = points.reduce(into: [Segment: Int]()) { $0[$1[keyPath: segment], default: 0] += 1 }
+    return Set(counts.compactMap { $0.value == 1 ? $0.key : nil })
+}
+
 struct Trend: View, Equatable {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -250,6 +256,10 @@ struct Trend: View, Equatable {
     var body: some View {
         let samples = snapshot.metric == .network ? [] : snapshot.samples(range, limit: mini ? 160 : 480)
         let networkPoints = snapshot.metric == .network ? snapshot.seriesSamples(range, limit: mini ? 160 : 480) : []
+        let singleSegments = singlePointSegments(samples, by: \.segment)
+        let singleNetworkSegments = singlePointSegments(networkPoints, by: \.segment)
+        let latest = samples.last
+        let latestByName = networkPoints.reduce(into: [String: LinePoint]()) { $0[$1.name] = $1 }
         let plotStart = snapshot.plotStart(range)
         let maximum = snapshot.maximum(range)
         Group {
@@ -269,32 +279,43 @@ struct Trend: View, Equatable {
                         .interpolationMethod(.monotone)
                         .foregroundStyle(DetailSeriesChart.colors[point.name] ?? .gray)
                         .lineStyle(StrokeStyle(lineWidth: mini ? 1.5 : 2))
+                    if singleNetworkSegments.contains(point.segment), point.id != latestByName[point.name]?.id {
+                        PointMark(x: .value("分钟", point.minute), y: .value("MB/s", point.plotValue(for: .network)))
+                            .foregroundStyle(DetailSeriesChart.colors[point.name] ?? .gray).symbolSize(mini ? 7 : 13)
+                    }
                 }
                 if snapshot.metric == .network {
                     ForEach(["接收", "发送"], id: \.self) { name in
-                        if let latest = networkPoints.last(where: { $0.name == name }) {
+                        if let latest = latestByName[name] {
                             PointMark(x: .value("分钟", latest.minute), y: .value("MB/s", latest.plotValue(for: .network)))
                                 .foregroundStyle(DetailSeriesChart.colors[name] ?? .gray).symbolSize(mini ? 9 : 24)
                         }
                     }
                 }
                 ForEach(samples) { sample in
-                    AreaMark(x: .value("分钟", sample.minute), y: .value(snapshot.metric.unit, sample.value))
+                    AreaMark(x: .value("分钟", sample.minute), y: .value(snapshot.metric.unit, sample.value),
+                             series: .value("连续区间", sample.segment), stacking: .unstacked)
                         .interpolationMethod(.monotone)
                         .foregroundStyle(LinearGradient(colors: [chartColor.opacity(colorScheme == .dark ? 0.24 : 0.16), chartColor.opacity(0.025)], startPoint: .top, endPoint: .bottom))
-                    LineMark(x: .value("分钟", sample.minute), y: .value(snapshot.metric.unit, sample.value))
+                    LineMark(x: .value("分钟", sample.minute), y: .value(snapshot.metric.unit, sample.value),
+                             series: .value("连续区间", sample.segment))
                         .interpolationMethod(.monotone)
                         .foregroundStyle(chartColor).lineStyle(StrokeStyle(lineWidth: mini ? 1.5 : 2))
+                    if singleSegments.contains(sample.segment), sample.id != latest?.id {
+                        PointMark(x: .value("分钟", sample.minute), y: .value(snapshot.metric.unit, sample.value))
+                            .foregroundStyle(chartColor).symbolSize(mini ? 7 : 13)
+                    }
                 }
-                if let latest = samples.last {
+                if let latest {
                     PointMark(x: .value("分钟", latest.minute), y: .value(snapshot.metric.unit, latest.value))
                         .foregroundStyle(chartColor.opacity(colorScheme == .dark ? 0.24 : 0.16)).symbolSize(mini ? 45 : 110)
                     PointMark(x: .value("分钟", latest.minute), y: .value(snapshot.metric.unit, latest.value))
                         .foregroundStyle(chartColor).symbolSize(mini ? 9 : 24)
                 }
                 }
-                // 新采样平滑推进曲线和末端点；切换历史范围直接重设，避免跨范围插值。
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: snapshot.current?.date)
+                // 恢复采样时直接绘制新段的首点，避免末端标记滑过缺口。
+                .animation(reduceMotion || snapshot.startsNewSegment ? nil : .easeInOut(duration: 0.35),
+                           value: snapshot.current?.date)
                 .animation(nil, value: range)
                 .chartXScale(domain: plotStart...0)
                 .chartYScale(domain: (snapshot.metric == .network ? -maximum : 0)...maximum)
@@ -344,12 +365,14 @@ struct DetailSeriesChart: View, Equatable {
         "压缩": .purple, "非活跃": .teal, "空闲": .green, "读取": .blue, "写入": .orange, "接收": .blue, "发送": .red]
     var body: some View {
         let points = snapshot.seriesSamples(range, limit: 480)
+        let singleSegments = singlePointSegments(points, by: \.segment)
+        let latestByName = points.reduce(into: [String: LinePoint]()) { $0[$1.name] = $1 }
         let plotStart = snapshot.plotStart(range)
         let maximum = snapshot.maximum(range)
-        let names = Array(Set(points.map(\.name))).sorted()
+        let names = latestByName.keys.sorted()
         VStack(alignment: .leading, spacing: 12) {
             Label("分项趋势", systemImage: "chart.xyaxis.line").font(.headline)
-            if points.isEmpty {
+            if snapshot.missingReason != nil || points.isEmpty {
                 Text(snapshot.missingReason ?? "等待分项样本").foregroundStyle(.secondary).frame(height: 80)
             } else {
                 Chart {
@@ -366,15 +389,20 @@ struct DetailSeriesChart: View, Equatable {
                             .interpolationMethod(.monotone)
                             .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
                             .foregroundStyle(color)
+                        if singleSegments.contains(point.segment), point.id != latestByName[point.name]?.id {
+                            PointMark(x: .value("时间", point.minute), y: .value(snapshot.metric.unit, point.plotValue(for: snapshot.metric)))
+                                .symbolSize(12).foregroundStyle(color)
+                        }
                     }
                     ForEach(names, id: \.self) { name in
-                        if let latest = points.last(where: { $0.name == name }) {
+                        if let latest = latestByName[name] {
                             PointMark(x: .value("时间", latest.minute), y: .value(snapshot.metric.unit, latest.plotValue(for: snapshot.metric)))
                                 .symbolSize(22).foregroundStyle(Self.colors[name] ?? .gray)
                         }
                     }
                 }
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: snapshot.current?.date)
+                .animation(reduceMotion || snapshot.startsNewSegment ? nil : .easeInOut(duration: 0.35),
+                           value: snapshot.current?.date)
                 .animation(nil, value: range)
                 .chartXScale(domain: plotStart...0)
                 .chartYScale(domain: (snapshot.metric == .network ? -maximum : 0)...maximum)
@@ -411,17 +439,19 @@ struct MemorySeriesCharts: View, Equatable {
     private let names = ["活跃", "非活跃", "不可换出", "压缩", "空闲"]
     var body: some View {
         let points = snapshot.seriesSamples(range, limit: 480)
+        let singleSegments = singlePointSegments(points, by: \.segment)
         let plotStart = snapshot.plotStart(range)
         VStack(alignment: .leading, spacing: 12) {
             Label("内存分项趋势", systemImage: "chart.xyaxis.line").font(.headline)
             Text("各图纵轴独立缩放，刻度单位为 GB；高度不能直接比较。")
                 .font(.caption).foregroundStyle(.secondary)
-            if points.isEmpty {
+            if snapshot.missingReason != nil || points.isEmpty {
                 Text(snapshot.missingReason ?? "等待分项样本").foregroundStyle(.secondary)
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 10)], alignment: .leading, spacing: 10) {
                     ForEach(names, id: \.self) { name in
                         let samples = points.filter { $0.name == name }
+                        let latest = samples.last
                         let scale = MemoryTrendScale.domain(samples.map(\.value))
                         let color = DetailSeriesChart.colors[name] ?? .gray
                         VStack(alignment: .leading, spacing: 8) {
@@ -442,12 +472,17 @@ struct MemorySeriesCharts: View, Equatable {
                                         LineMark(x: .value("时间", point.minute), y: .value("GB", point.value), series: .value("连续区间", point.segment))
                                             .interpolationMethod(.monotone)
                                             .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)).foregroundStyle(color)
+                                        if singleSegments.contains(point.segment), point.id != latest?.id {
+                                            PointMark(x: .value("时间", point.minute), y: .value("GB", point.value))
+                                                .symbolSize(10).foregroundStyle(color)
+                                        }
                                     }
-                                    if let latest = samples.last {
+                                    if let latest {
                                         PointMark(x: .value("时间", latest.minute), y: .value("GB", latest.value)).symbolSize(20).foregroundStyle(color)
                                     }
                                 }
-                                .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: snapshot.current?.date)
+                                .animation(reduceMotion || snapshot.startsNewSegment ? nil : .easeInOut(duration: 0.35),
+                                           value: snapshot.current?.date)
                                 .animation(nil, value: range)
                                 .chartXScale(domain: plotStart...0)
                                 .chartYScale(domain: scale)

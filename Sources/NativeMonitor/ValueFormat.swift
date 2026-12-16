@@ -5,7 +5,8 @@ enum ValueFormat {
     static func number(_ value: Double, precision: Int) -> String {
         let digits = max(0, min(2, precision))
         let minimum = pow(10.0, -Double(digits))
-        if value > 0 && value < minimum / 2 {
+        // 系统采用向偶数舍入，恰好半个显示单位也会显示成零。
+        if value > 0 && value <= minimum / 2 {
             return "<\(minimum.formatted(.number.precision(.fractionLength(0...digits))))"
         }
         return value.formatted(.number.precision(.fractionLength(0...digits)))

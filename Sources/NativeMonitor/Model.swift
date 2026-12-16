@@ -25,7 +25,12 @@ enum HistoryRange: Int, CaseIterable, Identifiable {
     var id: Int { rawValue }
     var label: String { rawValue < 60 ? "\(rawValue) 分钟" : "\(rawValue / 60) 小时" }
 }
-struct Sample: Identifiable, Equatable { let id: Double; let minute: Double; let value: Double }
+struct Sample: Identifiable, Equatable {
+    let id: Double
+    let minute: Double
+    let value: Double
+    var segment: Int = 0
+}
 // 仅压缩绘图数据；每桶保留峰谷及首尾，统计继续使用原始样本。
 extension Sample {
     static func reduced(_ samples: [Sample], limit: Int) -> [Sample] {
@@ -50,7 +55,13 @@ extension Sample {
     }
 }
 struct Fact: Identifiable { let label: String; let value: String; var id: String { label } }
-struct TimedValue { let date: Date; let value: Double; var series: [String: Double] = [:] }
+struct TimedValue {
+    let date: Date
+    let value: Double
+    var series: [String: Double] = [:]
+    // 断点在写入时确定，后续调整采样频率不会改变过去的连续区间。
+    var segment: Int = 0
+}
 extension Array where Element == TimedValue {
     // 历史按时间递增；二分定位窗口，避免查看 5 分钟数据时扫描全天样本。
     func lowerBound(_ date: Date, strictlyAfter: Bool = false) -> Int {
@@ -128,6 +139,10 @@ struct Snapshot {
     var precision: Int = 1
     var cpuFactor: Double { metric == .cpu && cpuScale == .average ? 1 / Double(max(current?.cores.count ?? 0, 1)) : 1 }
     var missingReason: String? { current?.value == nil ? (current?.status ?? "等待真实样本") : nil }
+    var startsNewSegment: Bool {
+        guard value != nil, history.count >= 2 else { return true }
+        return history[history.count - 1].segment != history[history.count - 2].segment
+    }
     var value: Double? { current?.value.map { $0 * cpuFactor } }
     var formatted: (String, String) {
         guard let value else { return ("—", metric.unit) }
@@ -179,7 +194,7 @@ struct Snapshot {
         case .cpu: (cpuScale == .total ? "CPU 总量为各逻辑核心使用率之和，单核满载为 100%；用户包含 nice。" : "整机比例为各逻辑核心使用率的平均值，上限为 100%；用户包含 nice。") + "核心簇来自系统拓扑，核心类型根据拓扑和核心数量推断。首次采样需要等待下一次读数。"
         case .gpu: "Apple GPU 驱动报告的设备、渲染器和分块器利用率不可相加；驱动分配及使用系统内存属于实验性统计，并非独立显存或 GPU 独占内存。Metal 建议工作集是建议上限，不是实际占用。GPU Neural Accelerator 与独立 Apple Neural Engine 是不同硬件；当前应用未能读取两者的独立利用率。ANE 功耗为 IOReport 能量模型按驱动发布时间计算的区间平均值，接口为私有实现，停更或不可用时不显示；功耗不等于利用率。GPU 核心数按驱动核心掩码置位数推算，num_cores 不能直接视为启用核心数；字段和统计窗口没有稳定公开契约。"
         case .memory: "内存按 1 GB = 1,073,741,824 字节换算，与系统信息一致。主指标为活跃、不可换出和压缩页之和；活跃页可能包含文件缓存，非活跃页未计入；分项曲线另展示非活跃和空闲页，不能将所有曲线相加作为主指标。该值不是应用内存或内存压力，与系统其他工具的已用内存口径不同。统一内存由系统和 GPU 共享。"
-        case .disk: "速率是系统识别的块存储设备读写量之和；容量为用户主目录所在卷。系统缓存、外接设备和 APFS 共享空间会影响读数。"
+        case .disk: "按设备分别计算读写速率后汇总，排除明确标为虚拟接口的设备。设备变动或计数回退后等待下一次采样。容量为用户主目录所在卷。系统缓存、外接设备和 APFS 共享空间会影响读数。"
         case .sensors: "传感器来自 AppleSMC 私有接口，名称为系统提供的键名；可用项目随设备和系统版本变化。"
         case .network: "速率为处于运行状态的 en 接口接收或发送字节之和，包含本地网络流量；不统计 VPN、虚拟及其他名称接口，不能视为互联网流量。接口变化时重新建立速率基线。"
         }
@@ -200,7 +215,10 @@ struct Snapshot {
         var active: [String: Int] = [:]
         var segments: [(name: String, ordinal: Int, samples: [Sample])] = []
         var counts: [String: Int] = [:]
+        var previousSegment: Int?
         for item in historyWindow(range) {
+            if item.segment != previousSegment { active.removeAll(keepingCapacity: true) }
+            previousSegment = item.segment
             for name in Array(active.keys) where item.series[name] == nil { active.removeValue(forKey: name) }
             for (name, value) in item.series {
                 let index: Int
@@ -233,11 +251,20 @@ struct Snapshot {
     }
     func samples(_ range: HistoryRange, limit: Int? = nil) -> [Sample] {
         guard value != nil else { return [] }
-        let samples = historyWindow(range).map { item in
-            return Sample(id: item.date.timeIntervalSinceReferenceDate,
-                          minute: item.date.timeIntervalSince(now) / 60, value: item.value * cpuFactor)
+        let window = historyWindow(range)
+        var result: [Sample] = []
+        var segment: [Sample] = []
+        for item in window {
+            if let last = segment.last, last.segment != item.segment {
+                result += limit.map { Sample.reduced(segment, limit: $0) } ?? segment
+                segment.removeAll(keepingCapacity: true)
+            }
+            segment.append(Sample(id: item.date.timeIntervalSinceReferenceDate,
+                                  minute: item.date.timeIntervalSince(now) / 60,
+                                  value: item.value * cpuFactor, segment: item.segment))
         }
-        return limit.map { Sample.reduced(samples, limit: $0) } ?? samples
+        let tail = limit.map { Sample.reduced(segment, limit: $0) } ?? segment
+        return result.isEmpty ? tail : result + tail
     }
 }
 
@@ -306,7 +333,12 @@ struct AppearanceSettings: Equatable {
     private(set) var histories: [Metric: [TimedValue]] = [:]
     private(set) var now = Date()
     private var timer: Timer?
+    private let clock: () -> ContinuousClock.Instant
+    private let clockOrigin: ContinuousClock.Instant
+    private var elapsed: TimeInterval { clockOrigin.duration(to: clock()) / .seconds(1) }
     private var systemRequest = SamplingRequest()
+    private var resetSystemBaseline = false
+    private var samplingTimeout: TimeInterval { Double(max(6, interval * 3)) }
     private var gpuRequest = SamplingRequest()
     @Published private(set) var sensors: [SensorReading] = []
     @Published private(set) var sensorStatus = "等待传感器采样"
@@ -318,8 +350,10 @@ struct AppearanceSettings: Equatable {
     private(set) var coreClusters: [CPUCluster]?
     private var coreLabelsCount = 0
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, clock: @escaping () -> ContinuousClock.Instant = { .now }) {
         self.defaults = defaults
+        self.clock = clock
+        clockOrigin = clock()
         appearance = AppearanceSettings(defaults: defaults)
         theme = Theme(rawValue: defaults.string(forKey: "theme") ?? "") ?? .system
         range = HistoryRange(rawValue: defaults.integer(forKey: "historyRange")) ?? .short
@@ -347,16 +381,20 @@ struct AppearanceSettings: Equatable {
     func stop() {
         timer?.invalidate()
         timer = nil
+        resetSystemBaseline = true
         systemRequest.invalidate()
         gpuRequest.invalidate()
         sensorRequest.invalidate()
     }
-    private func refresh() {
-        let date = Date(), uptime = ProcessInfo.processInfo.systemUptime
-        let timeout = Double(max(6, interval * 3))
+    // 唤醒后任意一组回调都可能先于定时器抵达。统一按包含睡眠的连续时钟
+    // 判定超时，必须先于 finish() 清除过期请求的有效标记。
+    private func expireRequests(at uptime: TimeInterval) {
+        let date = Date()
+        let timeout = samplingTimeout
         var unavailable: [Metric: MetricReading] = [:]
         if systemRequest.timedOut(at: uptime, after: timeout) {
-            logger.warning("系统采样超时，等待当前调用结束")
+            resetSystemBaseline = true
+            logger.warning("系统采样超时，等待恢复")
             for metric in [Metric.cpu, .memory, .disk, .network] {
                 unavailable[metric] = MetricReading(date: date, value: nil, status: "采样超时，等待恢复", facts: [], rows: [])
             }
@@ -371,12 +409,18 @@ struct AppearanceSettings: Equatable {
             sensors = []
             sensorStatus = "传感器采样超时，等待恢复"
         }
+    }
+    private func refresh() {
+        let uptime = elapsed
+        expireRequests(at: uptime)
         let collector = collector
         if sensorRequest.begin(at: uptime) {
             sensorQueue.async { [weak self] in
                 let readings = collector.readSensors()
                 DispatchQueue.main.async {
-                    guard let self, self.sensorRequest.finish() else { return }
+                    guard let self else { return }
+                    self.expireRequests(at: self.elapsed)
+                    guard self.sensorRequest.finish() else { return }
                     let sensors = readings ?? []
                     let status = readings == nil ? "传感器数据不可用" : sensors.isEmpty ? "未发现可读取的温度或风扇传感器" : ""
                     if self.sensors != sensors { self.sensors = sensors }
@@ -385,10 +429,15 @@ struct AppearanceSettings: Equatable {
             }
         }
         if systemRequest.begin(at: uptime) {
+            let timeout = samplingTimeout
+            let resetBaseline = resetSystemBaseline
+            resetSystemBaseline = false
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                let results = collector.read()
+                let results = collector.read(timeout: timeout, resetBaseline: resetBaseline)
                 DispatchQueue.main.async {
-                    guard let self, self.systemRequest.finish() else { return }
+                    guard let self else { return }
+                    self.expireRequests(at: self.elapsed)
+                    guard self.systemRequest.finish() else { return }
                     self.record(results)
                 }
             }
@@ -397,7 +446,9 @@ struct AppearanceSettings: Equatable {
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let reading = collector.readGPU()
                 DispatchQueue.main.async {
-                    guard let self, self.gpuRequest.finish() else { return }
+                    guard let self else { return }
+                    self.expireRequests(at: self.elapsed)
+                    guard self.gpuRequest.finish() else { return }
                     self.record([.gpu: reading])
                 }
             }
@@ -407,43 +458,49 @@ struct AppearanceSettings: Equatable {
     func record(_ results: [Metric: MetricReading], at date: Date = Date()) {
         guard !results.isEmpty else { return }
         now = date
-        let validated = results.mapValues { reading -> MetricReading in
+        var validated = results
+        for (metric, reading) in results {
             let age = date.timeIntervalSince(reading.date)
-            guard age >= 0, age <= Double(max(6, interval * 3)),
+            guard age >= 0, age <= samplingTimeout,
                   reading.value.map({ $0.isFinite && $0 >= 0 }) ?? true,
                   reading.series.values.allSatisfy({ $0.isFinite && $0 >= 0 }) else {
-                return MetricReading(date: date, value: nil, status: "采样已过期或数据无效，等待下次采样", facts: [], rows: [])
-            }
-            return reading
-        }
-        for (metric, reading) in validated {
-            if reading.status == "采样已过期或数据无效，等待下次采样", readings[metric]?.status != reading.status {
-                logger.warning("丢弃过期或无效采样：\(metric.rawValue, privacy: .public)")
+                let invalid = MetricReading(date: date, value: nil, status: "采样已过期或数据无效，等待下次采样", facts: [], rows: [])
+                if readings[metric]?.status != invalid.status {
+                    logger.warning("丢弃过期或无效采样：\(metric.rawValue, privacy: .public)")
+                }
+                if metric == .cpu || metric == .disk || metric == .network { resetSystemBaseline = true }
+                histories[metric] = []
+                validated[metric] = invalid
+                continue
             }
             appendHistory(reading, for: metric)
         }
         readings.merge(validated) { _, new in new }
     }
     private func appendHistory(_ reading: MetricReading, for metric: Metric) {
-        if metric == .cpu {
-            if let previous = readings[metric], previous.cores.count != reading.cores.count { histories[metric] = [] }
-            if !reading.cores.isEmpty && coreLabelsCount != reading.cores.count {
-                coreLabelsCount = reading.cores.count
-                let topology = SystemReader.coreTopology(count: reading.cores.count)
-                coreLabels = topology.labels
-                coreClusters = topology.clusters
-            }
+        if metric == .cpu, !reading.cores.isEmpty, coreLabelsCount != reading.cores.count {
+            // 超时与暂时不可用都可能返回空核心列表，只有已知的核心数量变化才改变历史口径。
+            if coreLabelsCount != 0 { histories[metric] = [] }
+            coreLabelsCount = reading.cores.count
+            let topology = SystemReader.coreTopology(count: reading.cores.count)
+            coreLabels = topology.labels
+            coreClusters = topology.clusters
         }
-        if let value = reading.value {
-            // 系统时间回拨时重新建段，确保二分查找依赖的时间顺序成立。
-            if let last = histories[metric]?.last, reading.date <= last.date { histories[metric] = [] }
-            if let first = histories[metric]?.first,
-               first.date < now.addingTimeInterval(-Double(HistoryRange.day.rawValue * 60)) {
-                let expired = histories[metric]!.lowerBound(now.addingTimeInterval(-Double(HistoryRange.day.rawValue * 60)))
-                histories[metric]!.removeFirst(expired)
-            }
-            histories[metric, default: []].append(TimedValue(date: reading.date, value: value, series: reading.series))
-        } else { histories[metric] = [] }
+        // 系统时间回拨时重建历史，确保二分查找依赖的时间顺序成立。
+        if let last = histories[metric]?.last,
+           reading.date < last.date || (reading.date == last.date && reading.value != nil) { histories[metric] = [] }
+        let cutoff = now.addingTimeInterval(-Double(HistoryRange.day.rawValue * 60))
+        if let first = histories[metric]?.first, first.date < cutoff {
+            let expired = histories[metric]!.lowerBound(cutoff)
+            histories[metric]!.removeFirst(expired)
+        }
+        guard let value = reading.value else { return }
+        let last = histories[metric]?.last
+        var segment = last?.segment ?? 0
+        if let last, readings[metric]?.value == nil || reading.date.timeIntervalSince(last.date) > samplingTimeout {
+            segment += 1
+        }
+        histories[metric, default: []].append(TimedValue(date: reading.date, value: value, series: reading.series, segment: segment))
     }
     func snapshot(_ metric: Metric) -> Snapshot {
         Snapshot(metric: metric, current: readings[metric], history: histories[metric] ?? [], now: readings[metric]?.date ?? now, cpuScale: cpuScale, precision: precision)
